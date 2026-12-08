@@ -124,3 +124,7 @@ folder); each Toybox app keeps its own.
 - **Locked out after typing a wrong token several times:** that address waits
   15 minutes. Restarting the service clears it: `sudo systemctl restart toybox-server`.
 - **Lost the admin token:** make a new one with `sudo -u toybox toybox-server token add --name admin2 --role admin`.
+
+## Docker
+
+To run the server in a container instead, see [docker/README.md](docker/README.md).

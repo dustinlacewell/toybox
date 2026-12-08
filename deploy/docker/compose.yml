@@ -1,0 +1,27 @@
+# Toybox server with Docker Compose. Copy this folder, edit the two paths, then:
+#
+#   docker compose build
+#   docker compose run --rm toybox toybox-server init --name "My library"   # first time only: prints the admin token
+#   docker compose up -d
+#
+# Put HTTPS in front of port 8787 (Caddy, Traefik, a Cloudflare Tunnel...);
+# tokens travel in every request.
+services:
+  toybox:
+    build:
+      context: .
+      args:
+        TOYBOX_VERSION: ${TOYBOX_VERSION:-0.7.0}
+    image: toybox-server:${TOYBOX_VERSION:-0.7.0}
+    container_name: toybox
+    # The owner of the two folders below (`id -u`:`id -g`).
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "8787:8787"
+    volumes:
+      # server.json (tokens), cache, uploads: small, keep it on fast storage.
+      - ${TOYBOX_DATA_DIR:-./data}:/data
+      # The assets and the library database: the big one. Optional: leave this
+      # line out to keep the library inside the folder above.
+      - ${TOYBOX_LIBRARY_DIR:-./library}:/data/library
+    restart: unless-stopped
