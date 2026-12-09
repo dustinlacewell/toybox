@@ -2,13 +2,13 @@
 # ARM64, picked from the machine that builds it). The release's minisign
 # signature is checked before the program goes into the image.
 #
-#   docker build --build-arg TOYBOX_VERSION=0.7.0 -t toybox-server deploy/docker
+#   docker build --build-arg TOYBOX_VERSION=0.8.0 -t toybox-server deploy/docker
 #
 # Everything the server keeps is under /data (server.json, tokens, cache,
 # uploads) and /data/library (the assets and the library database). See
 # deploy/docker/README.md.
 FROM ubuntu:24.04 AS fetch
-ARG TOYBOX_VERSION=0.7.0
+ARG TOYBOX_VERSION=0.8.0
 ARG RELEASE_REPO=dustinlacewell/toybox
 # Same key as deploy/install.sh (RELEASE_PUBKEY) and tauri.conf.json.
 ARG RELEASE_PUBKEY=dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEIxMjJDN0RBNkVCMDAwOEUKUldTT0FMQnUyc2Npc2REcGVhczJ4VmFGM0dSVTdKZjcxMlRRem94eExSSUd1MnpNSXdvS0lmTjAK
@@ -33,7 +33,7 @@ RUN set -eu; \
     /usr/local/bin/toybox-server --version
 
 FROM ubuntu:24.04
-ARG TOYBOX_VERSION=0.7.0
+ARG TOYBOX_VERSION=0.8.0
 LABEL org.opencontainers.image.title="Toybox server" \
       org.opencontainers.image.source="https://github.com/dustinlacewell/toybox" \
       org.opencontainers.image.version="$TOYBOX_VERSION"
