@@ -14,7 +14,7 @@ pub fn migrate_library(root:&Path,cache:&Path)->Result<serde_json::Value,String>
             let kind=match &entry.content{seed::SeedContent::Model{..}=>"model",seed::SeedContent::Material{..}=>"material",seed::SeedContent::AnimationSource{..}=>"animation",seed::SeedContent::Audio{..}=>"audio",seed::SeedContent::Plugin{type_id,..}=>type_id.as_str()};
             *counts.entry(kind.to_string()).or_insert(0usize)+=1;
         }
-        Ok(serde_json::json!({"storageVersion":manifest["storageVersion"],"sourceEntries":entries.len(),"validatedCachedItems":validated_cache_items,"counts":counts,"backupDirectory":root.join("_library_config/migration-backups")}))
+        Ok(serde_json::json!({"storageVersion":manifest["storageVersion"],"sourceEntries":entries.len(),"validatedCachedItems":validated_cache_items,"counts":counts,"backupDirectory":crate::infra::layout::migration_backups(root)}))
     })().map_err(|e|e.to_string())
 }
 

@@ -23,7 +23,7 @@ pub fn load_packs_for(handle: &crate::infra::registry::LibraryHandle) -> AppResu
 
 /// The packs (sources) of the library at `root`.
 pub fn load_packs(root:&Path)->AppResult<Vec<PackMeta>> {
-    let store=crate::infra::store::Store::local(root,&root.join("_library_config/none"));
+    let store=crate::infra::store::Store::local(root,&crate::infra::layout::config_path(root, "none"));
     if !crate::infra::store::manifest_exists(root) {
         return Err(crate::error::AppError::msg(format!("not a Toybox library: no manifest in {}", root.display())));
     }

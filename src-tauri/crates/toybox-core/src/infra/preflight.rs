@@ -64,7 +64,7 @@ pub struct Preflight {
 }
 
 fn journal_version(root: &Path) -> AppResult<u32> {
-    let path = root.join("_library_config/migrations.json");
+    let path = crate::infra::layout::migrations_journal(root);
     match std::fs::read(&path) {
         Ok(bytes) => {
             let journal: Value = serde_json::from_slice(&bytes)?;
@@ -88,7 +88,7 @@ pub struct SourceCount {
 
 /// Count the kept source files that are not in shared storage yet, without changing the database.
 pub fn count_unshared_sources(root: &Path) -> AppResult<SourceCount> {
-    let db = root.join(crate::config::LIBRARY_DB_REL);
+    let db = crate::infra::layout::library_db(root);
     let mut count = SourceCount::default();
     if !db.is_file() {
         return Ok(count);
@@ -151,7 +151,7 @@ pub struct SubstanceCount {
 
 /// Count the materials whose Substance archive is still a shared source, without changing the database.
 pub fn count_substance_archives(root: &Path) -> AppResult<SubstanceCount> {
-    let db = root.join(crate::config::LIBRARY_DB_REL);
+    let db = crate::infra::layout::library_db(root);
     let mut count = SubstanceCount::default();
     if !db.is_file() {
         return Ok(count);
@@ -201,7 +201,7 @@ fn summary(version: u32) -> &'static str {
 /// Look at the library at `root` and say what opening it with this build would do.
 pub fn check(root: &Path) -> AppResult<Preflight> {
     let format_version = journal_version(root)?;
-    let db = root.join(crate::config::LIBRARY_DB_REL);
+    let db = crate::infra::layout::library_db(root);
     let mut notes = Vec::new();
     let newer = format_version > LATEST_VERSION;
     let mut count = SourceCount::default();

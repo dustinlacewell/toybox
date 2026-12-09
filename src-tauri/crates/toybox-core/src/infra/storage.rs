@@ -11,7 +11,7 @@ use crate::{
     },
     error::{AppError, AppResult},
     infra::{
-        fsio, retention,
+        fsio, layout, retention,
         store::{self, CatalogWrite, Delta, Store},
     },
 };
@@ -24,7 +24,15 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// The storage journal, relative to the root of a library keeping metadata in place (tests).
+#[cfg_attr(not(test), allow(dead_code))]
 const PENDING: &str = "_library_config/storage-pending.json";
+fn pending_path(root: &Path) -> PathBuf {
+    layout::config_path(root, "storage-pending.json")
+}
+fn pending_items_path(root: &Path) -> PathBuf {
+    layout::config_path(root, "storage-pending-items.json")
+}
 const LAYOUT: u64 = 1;
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -34,7 +42,7 @@ fn process_lock(root: &Path) -> AppResult<std::fs::File> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join("_library_config/storage.lock"))?;
+        .open(layout::storage_lock(root))?;
     file.try_lock().map_err(|error|AppError::msg(format!("Another Toybox process is changing this library, or its storage lock is unavailable. Close the other instance and retry: {error}")))?;
     Ok(file)
 }
@@ -630,7 +638,7 @@ fn publish_inner(root: &Path, cache: &Path, before: Value, mut after: Value) -> 
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let backup = root.join(format!("_library_config/migration-backups/storage-{stamp}"));
+    let backup = layout::migration_backups(&root).join(format!("storage-{stamp}"));
     fsio::write_bytes(&backup.join("manifest.before.json"), &serde_json::to_vec_pretty(&current)?)?;
     if let Some(old) = &old_cache {
         fsio::write_bytes(&backup.join("cache.before.json"), &serde_json::to_vec_pretty(old)?)?;
@@ -683,7 +691,7 @@ fn publish_inner(root: &Path, cache: &Path, before: Value, mut after: Value) -> 
     }
     // Make the minimum readable migration version durable before retiring any
     // legacy media. A crash cannot expose moved media to an older reader.
-    let migration_path = root.join("_library_config/migrations.json");
+    let migration_path = layout::migrations_journal(&root);
     let migration_before = if migration_path.exists() {
         Some(serde_json::from_slice::<Value>(&fsio::read_bytes(
             &migration_path,
@@ -715,7 +723,7 @@ fn publish_inner(root: &Path, cache: &Path, before: Value, mut after: Value) -> 
         cache_path: cache.to_string_lossy().into(),
         files,
         legacy_dirs: legacy_dirs.into_iter().collect(),
-        archive: format!("_library_config/migration-backups/storage-{stamp}/unindexed"),
+        archive: layout::storage_archive_rel(&root, &stamp.to_string()),
     };
     // The snapshot's own copy of the transaction is a record of what moved. The
     // four whole documents inside it are already saved as `manifest.before.json`
@@ -730,7 +738,7 @@ fn publish_inner(root: &Path, cache: &Path, before: Value, mut after: Value) -> 
     }
     fsio::write_bytes(&backup.join("transaction.json"), &serde_json::to_vec_pretty(&record)?)?;
     fsio::write_bytes_atomic(
-        &root.join(PENDING),
+        &pending_path(&root),
         &serde_json::to_vec_pretty(&transaction)?,
     )?;
     finish(&root, cache, transaction, Some(revision))?;
@@ -743,10 +751,10 @@ fn publish_inner(root: &Path, cache: &Path, before: Value, mut after: Value) -> 
 /// Skips a snapshot holding archived source folders (`unindexed`, the user's
 /// own leftover files) and the one an unfinished journal still points at.
 fn prune_snapshots(root: &Path) {
-    let backups = root.join("_library_config/migration-backups");
-    let pending = fsio::read_bytes(&root.join(PENDING))
+    let backups = layout::migration_backups(root);
+    let pending = fsio::read_bytes(&pending_path(&root))
         .ok()
-        .or_else(|| fsio::read_bytes(&root.join(PENDING_ITEMS)).ok())
+        .or_else(|| fsio::read_bytes(&pending_items_path(&root)).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|journal| journal["archive"].as_str().map(String::from))
         .and_then(|archive| Path::new(&archive).parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()));
@@ -791,16 +799,16 @@ pub(crate) fn settle(root: &Path, cache: &Path) -> AppResult<()> {
 
 /// Whether a publication journal is waiting to be finished.
 pub(crate) fn publication_pending(root: &Path) -> bool {
-    root.join(PENDING_ITEMS).exists() || root.join(PENDING).exists()
+    pending_items_path(&root).exists() || pending_path(&root).exists()
 }
 
 fn recover_inner(root: &Path, cache: &Path) -> AppResult<()> {
-    let items_path = root.join(PENDING_ITEMS);
+    let items_path = pending_items_path(&root);
     if items_path.exists() {
         let transaction: ItemsTransaction = serde_json::from_slice(&fsio::read_bytes(&items_path)?)?;
         finish_items(root, cache, transaction, None)?;
     }
-    let path = root.join(PENDING);
+    let path = pending_path(&root);
     if !path.exists() {
         return Ok(());
     }
@@ -832,7 +840,7 @@ fn recover_inner(root: &Path, cache: &Path) -> AppResult<()> {
 fn finish(root: &Path, cache: &Path, transaction: Transaction, expect: Option<i64>) -> AppResult<()> {
     if let Some(after) = &transaction.migration_after {
         let current: Value = serde_json::from_slice(&fsio::read_bytes(
-            &root.join("_library_config/migrations.json"),
+            &layout::migrations_journal(&root),
         )?)?;
         if Some(&current) != transaction.migration_before.as_ref() && &current != after {
             return Err(AppError::msg(
@@ -869,12 +877,12 @@ fn finish(root: &Path, cache: &Path, transaction: Transaction, expect: Option<i6
     store.commit(CatalogWrite { manifest: Some(&transaction.manifest_after), catalog: catalog_after.as_ref(), expect_manifest_revision: expect })?;
     if let Some(after) = &transaction.migration_after {
         fsio::write_bytes_atomic(
-            &root.join("_library_config/migrations.json"),
+            &layout::migrations_journal(&root),
             &serde_json::to_vec_pretty(after)?,
         )?;
     }
     retire(root, &transaction.files, &transaction.legacy_dirs, &transaction.archive)?;
-    fsio::remove_file_if_exists(&root.join(PENDING))
+    fsio::remove_file_if_exists(&pending_path(&root))
 }
 
 // ---- publishing some items --------------------------------------------------
@@ -886,6 +894,7 @@ thread_local! {
     pub(crate) static FAIL_APPLY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 const PENDING_ITEMS: &str = "_library_config/storage-pending-items.json";
 
 /// The journal of a publication of some items: only what the commit touches.
@@ -1033,7 +1042,7 @@ impl ItemPlan {
             }
         }
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let backup = root.join(format!("_library_config/migration-backups/storage-{stamp}"));
+        let backup = layout::migration_backups(&root).join(format!("storage-{stamp}"));
         fsio::write_bytes(&backup.join("items.before.json"), &serde_json::to_vec_pretty(&before)?)?;
         for (source, _) in self.plan.replacements.iter().filter(|(_, target)| self.plan.documents.contains_key(*target)) {
             fsio::write_bytes(&backup.join("scenes").join(format!("{}.gltf", hash_bytes(source.as_bytes()))), &fsio::read_bytes(&under(&root, source)?)?)?;
@@ -1053,10 +1062,10 @@ impl ItemPlan {
             before,
             files,
             legacy_dirs: std::mem::take(&mut self.staging_dirs),
-            archive: format!("_library_config/migration-backups/storage-{stamp}/unindexed"),
+            archive: layout::storage_archive_rel(&root, &stamp.to_string()),
         };
         fsio::write_bytes(&backup.join("transaction.json"), &serde_json::to_vec_pretty(&transaction)?)?;
-        fsio::write_bytes_atomic(&root.join(PENDING_ITEMS), &serde_json::to_vec_pretty(&transaction)?)?;
+        fsio::write_bytes_atomic(&pending_items_path(&root), &serde_json::to_vec_pretty(&transaction)?)?;
         self.journaled = true;
         finish_items(&root, cache, transaction, delta.expect_manifest_revision)?;
         prune_snapshots(&root);
@@ -1106,7 +1115,7 @@ fn finish_items(root: &Path, cache: &Path, transaction: ItemsTransaction, expect
     if std::env::var_os("TOYBOX_TRACE").is_some() {
         eprintln!("publish rows: {:.1} ms, retire originals: {:.1} ms", applied.as_secs_f64() * 1000.0, (started.elapsed() - applied).as_secs_f64() * 1000.0);
     }
-    fsio::remove_file_if_exists(&root.join(PENDING_ITEMS))
+    fsio::remove_file_if_exists(&pending_items_path(&root))
 }
 
 /// After the documents are published: remove the originals of the files that were
@@ -1144,7 +1153,7 @@ fn retire(root: &Path, files: &[CopyFile], legacy_dirs: &[String], archive: &str
     }
     // Preserve unindexed source extras and old pack.json files as migration
     // backups instead of retaining pack trees in the managed media directory.
-    if !archive.starts_with("_library_config/migration-backups/storage-")
+    if !layout::is_storage_archive_rel(archive)
         || Path::new(archive)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
@@ -1416,6 +1425,47 @@ mod tests {
         };
         write(root, PENDING, &serde_json::to_vec(&transaction).unwrap());
         (before, after)
+    }
+    #[test]
+    fn with_metadata_outside_the_library_the_journal_lives_there_and_set_aside_files_stay_with_the_library() {
+        let (root, cache) = fixture("external-metadata");
+        let config_dir = root.with_file_name(format!("{}-config", root.file_name().unwrap().to_string_lossy()));
+        layout::use_external_config(&root, &config_dir);
+        let after = json!({"assets":[],"storageVersion":1});
+        write(&root, config::SEED_REL, &serde_json::to_vec(&after).unwrap());
+        write(&root, "library/p/a.wav", b"original");
+        write(&root, "library/audio/key/a.wav", b"original");
+        write(&root, "library/_import_left/notes.txt", b"extra source file");
+        let transaction = Transaction {
+            manifest_before: json!({"assets":[]}),
+            manifest_after: after.clone(),
+            cache_before: None,
+            cache_after: None,
+            migration_before: None,
+            migration_after: None,
+            cache_path: cache.to_string_lossy().into(),
+            files: vec![CopyFile {
+                source: "library/p/a.wav".into(),
+                target: "library/audio/key/a.wav".into(),
+                digest: hash_bytes(b"original"),
+                target_digest: hash_bytes(b"original"),
+            }],
+            legacy_dirs: vec!["library/_import_left".into()],
+            archive: layout::storage_archive_rel(&root, "1"),
+        };
+        fsio::write_bytes(&pending_path(&root), &serde_json::to_vec(&transaction).unwrap()).unwrap();
+        assert!(config_dir.join("storage-pending.json").is_file(), "the journal is metadata");
+        assert!(config_dir.join("library.db").is_file(), "so is the database");
+
+        recover(&root, &cache).unwrap();
+        assert!(!pending_path(&root).exists(), "the journal was finished");
+        assert!(!root.join("library/p/a.wav").exists() && root.join("library/audio/key/a.wav").exists());
+        let archived = root.join("_library_archive/storage-1/unindexed/_import_left/notes.txt");
+        assert_eq!(std::fs::read(&archived).unwrap(), b"extra source file", "set-aside files stay on the library's disk");
+        assert!(root.join(".toybox-storage.lock").is_file(), "the lock is with the files");
+        assert!(!root.join("_library_config").exists(), "no metadata is written into the library");
+        std::fs::remove_dir_all(&root).unwrap();
+        std::fs::remove_dir_all(&config_dir).unwrap();
     }
     #[test]
     fn a_journal_from_another_platform_finishes_without_its_foreign_cache() {

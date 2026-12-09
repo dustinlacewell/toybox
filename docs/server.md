@@ -41,19 +41,41 @@ toybox-server serve --data /var/lib/toybox                      # 127.0.0.1:8787
 
 ```text
 /var/lib/toybox/
-  server.json   name and tokens (SHA-256 hashes only), written atomically
-  library/      the Toybox library: _library_config/ and library/ inside;
-                _library_config/library.db holds the items, derived assets, tags,
-                content fingerprints, rigs and change log (the truth)
-  cache/        shared thumbnails (and the place of user.db, which holds personal
-                data on a client and nothing on a server); rebuildable
-  uploads/      imports in progress; temporary
+  server.json      name and tokens (SHA-256 hashes only), written atomically
+  library/         the library's asset files (library/ inside it)
+  library-config/  the library's metadata: library.db holds the items, derived
+                   assets, tags, content fingerprints, rigs and change log (the
+                   truth); also the migration journal, snapshots and backups
+  cache/           shared thumbnails (and the place of user.db, which holds personal
+                   data on a client and nothing on a server); rebuildable
+  uploads/         imports in progress; temporary
 ```
 
-Before the databases (migration step 4) `library/_library_config/catalog.json` was the
+The metadata is kept apart from the asset files so each can live on suitable
+storage: for example `library/` on a big disk and the rest of the data folder on a
+fast, backed-up one. `--library-config DIR` (or `TOYBOX_LIBRARY_CONFIG`) puts the
+metadata folder somewhere else. A desktop library keeps the same metadata inside
+the library folder instead, as `_library_config/`.
+
+**Moving to this layout.** Servers before 0.8 kept the metadata inside the library
+(`library/_library_config/`), as the desktop app does. The first time a newer server
+opens such a data folder (when it starts, or on `migrate` or `snapshot restore`), it
+copies that folder to the metadata folder, checks every file arrived byte for byte,
+and renames the original to `library/_library_config.moved-<time>`; delete that once
+the server works. Nothing is changed if the copy does not match, and an interrupted
+move is started over or finished on the next start. If both places hold metadata the
+server refuses to start rather than guess: keep the current one and move the other
+away. `toybox-server status` says where the metadata is (or that it will move).
+
+With the metadata outside the library, two things stay with the files because they
+are about the files: the storage lock (`library/.toybox-storage.lock`) and files a
+storage migration sets aside (`library/_library_archive/storage-<stamp>/`, where the
+desktop layout uses `_library_config/migration-backups/storage-<stamp>/unindexed`).
+
+Before the databases (migration step 4) `catalog.json` in the metadata folder was the
 manifest, and `cache/` also held `catalog.json` and `content-hashes.json`. The first
 start of a current server converts them into `library.db` and moves the old files
-into `library/_library_config/migration-backups/0004-<stamp>/`; see
+into `migration-backups/0004-<stamp>/` in the metadata folder; see
 [SQLite library storage](sqlite-storage.md). The library database is not meant to be
 edited by hand: change the library through the API or the desktop app. Opening it
 read-only with a SQLite tool is fine.
@@ -239,8 +261,8 @@ skipped and not retried until the next start.
 A file of the library; `path` is library-relative, for example
 `library/audio/3f9c0a41de7b2c10/footsteps.wav` (percent-encode as usual).
 
-- **Only `library/**` is served.** `_library_config/` (`library.db` and
-  migration backups), the caches, `server.json` and files of imports not yet
+- **Only `library/**` is served.** The metadata (`library.db`, journals,
+  snapshots, backups, wherever it is kept), `_library_archive/`, the caches, `server.json` and files of imports not yet
   committed (`library/_import_*`) are never served, nor is anything reached
   through a symbolic link that leaves `library/`. The rest is everything the
   catalog refers to, including original source files kept with items.
@@ -436,7 +458,7 @@ timestamped `catalog-before-delete-*.json` backups of the deleted entries and th
 deleted derived rows beside the library database and the cache folder, and keeps the
 newest 5 of each; an item's emptied set folder is
 removed with its last file. Publication snapshots under
-`_library_config/migration-backups/storage-*` are pruned the same way (the `0004-*` step 4 backup is never pruned), and both
+`migration-backups/storage-*` in the metadata folder are pruned the same way (the `0004-*` step 4 backup is never pruned), and both
 that and a sweep of already-empty set folders also run once when the library is
 first opened.)
 
@@ -471,7 +493,7 @@ address) of items:
 version 1 client gets `{ revision (string), updated, assets }` with the touched items themselves.
 This is `toybox-core`'s `ops::metadata::update_entries`: under the write lock the
 entries and their derived rows are rewritten in one database transaction (a backup of the
-edited entries as they were, `_library_config/catalog-before-metadata-<stamp>.json`,
+edited entries as they were, `catalog-before-metadata-<stamp>.json` in the metadata folder,
 stays beside `library.db`; the newest ten are kept), and no file moves:
 neither tags nor provenance are part of where an item's files are stored or of its
 content fingerprint. Every client sees the change when it next follows `/changes`.
@@ -584,7 +606,7 @@ and the one in `tauri.conf.json` differ.) `--binary` and `--source` work as befo
 
 ### Before a migration: `migrate --check` and snapshots
 
-A new version may change the library's format (the steps listed in `_library_config/migrations.json`; step 5 stores
+A new version may change the library's format (the steps listed in `migrations.json` in the metadata folder; step 5 stores
 each kept source file once per library, step 6 makes each Substance archive an asset of its own). The server runs pending steps when it starts. To see first:
 
 ```text
@@ -598,7 +620,7 @@ bytes), a rough time, free disk space against what the step needs at its peak, w
 **after a step like 5, older Toybox apps and servers refuse the library** ("migrated by a newer Toybox").
 
 Before a migration that rewrites entries (step 5 or 6), core copies `library.db` alone (SQLite `VACUUM INTO`, consistent)
-to `library/_library_config/snapshots/library-v<version>-<UTC time>.db` and keeps the newest 3.
+to `snapshots/library-v<version>-<UTC time>.db` in the metadata folder and keeps the newest 3.
 
 What a snapshot can and cannot do: **it restores entries, not files.** Step 5 moves the kept source files into shared
 storage and deletes the copies beside the items, so a snapshot of before names files that are gone. Therefore:
@@ -656,15 +678,15 @@ are atomic). The database itself allows one writer at a time; readers (browsing,
 
 Everything is in the data folder. Copy `/var/lib/toybox` (the `cache/` and
 `uploads/` folders may be skipped; they are rebuilt or temporary) with rsync,
-a snapshot or a plain copy. The library database `library/_library_config/library.db`
-runs in WAL mode, so it has `library.db-wal` and `library.db-shm` files beside it
+a snapshot or a plain copy (and the metadata folder, if `--library-config` put it
+elsewhere). The library database `library-config/library.db` runs in WAL mode, so it has `library.db-wal` and `library.db-shm` files beside it
 while the service runs: copy all three together, or stop the service first. A copy taken
 while an import or delete is running
-can be inconsistent; core's own transaction journals in
-`library/_library_config/` repair that on the next start, but a quiet moment is
-better. To restore, put the folder back and start the service. The `library/`
-folder inside is an ordinary Toybox library, so it can also be added to the
-desktop app as a local library.
+can be inconsistent; core's own transaction journals in the
+metadata folder repair that on the next start, but a quiet moment is
+better. To restore, put the folder back and start the service. To open the library
+in the desktop app, copy `library-config/` into the library folder as
+`_library_config/` and add the library folder as a local library.
 
 ## Libraries made on Windows
 

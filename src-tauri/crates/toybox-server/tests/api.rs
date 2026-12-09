@@ -57,6 +57,11 @@ impl Harness {
     fn library(&self) -> PathBuf {
         self.dir.join("library")
     }
+
+    /// The library's metadata folder: outside the library, in the data folder.
+    fn config(&self) -> PathBuf {
+        self.dir.join("library-config")
+    }
 }
 
 impl Drop for Harness {
@@ -424,7 +429,7 @@ async fn a_symlink_inside_the_library_cannot_lead_out_or_to_internals() {
     std::fs::write(h.dir.join("secret.txt"), b"top secret").unwrap();
     std::fs::create_dir_all(h.library().join("library/audio")).unwrap();
     std::os::unix::fs::symlink(h.dir.join("secret.txt"), h.library().join("library/audio/out.txt")).unwrap();
-    std::os::unix::fs::symlink(h.library().join("_library_config/catalog.json"), h.library().join("library/audio/manifest.json")).unwrap();
+    std::os::unix::fs::symlink(h.config().join("library.db"), h.library().join("library/audio/manifest.json")).unwrap();
     for path in ["/api/v1/files/library/audio/out.txt", "/api/v1/files/library/audio/manifest.json"] {
         let reply = call(&h, "GET", path, Some(&read)).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
@@ -741,7 +746,7 @@ async fn a_library_changed_on_disk_is_noticed() {
     assert_eq!(import_sky(&other, &write, "uid://copied", "Copied").await.status, StatusCode::OK);
     std::fs::remove_dir_all(h.library().join("library")).unwrap();
     copy_dir(&other.library().join("library"), &h.library().join("library"));
-    std::fs::copy(other.library().join(toybox_core::config::LIBRARY_DB_REL), h.library().join(toybox_core::config::LIBRARY_DB_REL)).unwrap();
+    std::fs::copy(other.config().join("library.db"), h.config().join("library.db")).unwrap();
     let catalog = call(&h, "GET", "/api/v1/catalog", Some(&read)).await.json();
     assert_eq!(catalog["assets"][0]["id"], "uid://copied");
     assert_ne!(call(&h, "GET", "/api/v1/info", Some(&read)).await.json()["revision"], first);
@@ -758,7 +763,7 @@ async fn a_library_copied_up_from_windows_with_a_half_finished_change_is_served(
     let read = h.token("reader", Role::Read);
     std::fs::remove_dir_all(h.library().join("library")).unwrap();
     copy_dir(&source.library().join("library"), &h.library().join("library"));
-    std::fs::copy(source.library().join(toybox_core::config::LIBRARY_DB_REL), h.library().join(toybox_core::config::LIBRARY_DB_REL)).unwrap();
+    std::fs::copy(source.config().join("library.db"), h.config().join("library.db")).unwrap();
     let after: Value = toybox_core::infra::store::read_manifest(&source.library()).unwrap();
     let back = '\u{5c}';
     let foreign_cache = if cfg!(windows) {
@@ -769,9 +774,9 @@ async fn a_library_copied_up_from_windows_with_a_half_finished_change_is_served(
     let journal = json!({
         "manifest_before": {"assets": []}, "manifest_after": after,
         "cache_before": null, "cache_after": null, "cache_path": foreign_cache,
-        "files": [], "legacy_dirs": [], "archive": "_library_config/migration-backups/storage-1/unindexed",
+        "files": [], "legacy_dirs": [], "archive": "_library_archive/storage-1/unindexed",
     });
-    std::fs::write(h.library().join("_library_config/storage-pending.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
+    std::fs::write(h.config().join("storage-pending.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
     // The server's own cache says it was built for a folder this machine does not have.
     let stale = json!({"schemaVersion": 5, "libraryRoot": format!("Z:{back}nonexistent{back}Lib"), "assets": []});
     std::fs::create_dir_all(h.dir.join("cache")).unwrap();
@@ -781,7 +786,7 @@ async fn a_library_copied_up_from_windows_with_a_half_finished_change_is_served(
     assert_eq!(catalog.status, StatusCode::OK, "{}", String::from_utf8_lossy(&catalog.body));
     let catalog = catalog.json();
     assert_eq!(catalog["assets"][0]["id"], "uid://winlib");
-    assert!(!h.library().join("_library_config/storage-pending.json").exists(), "the journal was finished");
+    assert!(!h.config().join("storage-pending.json").exists(), "the journal was finished");
     let file = catalog["assets"][0]["files"][0].as_str().unwrap().to_string();
     let reply = call(&h, "GET", &format!("/api/v1/files/{file}"), Some(&read)).await;
     assert_eq!((reply.status, reply.body), (StatusCode::OK, SKY.to_vec()));
@@ -813,7 +818,8 @@ fn the_command_line_sets_up_and_reports() {
     assert_eq!(code, 0, "{out}{err}");
     let admin = secret_in(&out);
     assert!(admin.starts_with("tbx_") && out.contains("ONLY THIS ONCE"));
-    assert!(dir.join("library").join(toybox_core::config::LIBRARY_DB_REL).is_file());
+    assert!(dir.join("library-config").join("library.db").is_file(), "the metadata is kept outside the library");
+    assert!(!dir.join("library").join("_library_config").exists());
     assert!(dir.join("cache").is_dir() && dir.join("uploads").is_dir());
     let stored = std::fs::read_to_string(dir.join("server.json")).unwrap();
     assert!(!stored.contains(&admin), "only the hash is stored");
@@ -863,7 +869,7 @@ async fn the_catalog_carries_content_fingerprints_from_the_moment_an_item_is_upl
     assert_eq!(a, b, "same bytes, other id and name");
     assert_ne!(a, c);
     // The side cache is the hashes table of the library database.
-    let cache = toybox_core::infra::store::hashes::load(&h.library().join(toybox_core::config::LIBRARY_DB_REL));
+    let cache = toybox_core::infra::store::hashes::load(&h.config().join("library.db"));
     assert_eq!(cache.len(), 3);
     assert!(cache.keys().all(|key| key.starts_with("skybox/")));
     // Nothing of the manifest changed for it.
@@ -882,7 +888,7 @@ async fn fingerprints_added_in_the_background_change_the_catalog_etag_and_revisi
     assert_eq!(import_sky(&h, &write, "uid://sky_a", "Noon").await.status, StatusCode::OK);
     assert_eq!(import_sky(&h, &write, "uid://sky_b", "Dusk").await.status, StatusCode::OK);
     // A library that was never fingerprinted: no side cache, a restart.
-    toybox_core::infra::store::hashes::update(&h.library().join(toybox_core::config::LIBRARY_DB_REL), |map| map.clear()).unwrap();
+    toybox_core::infra::store::hashes::update(&h.config().join("library.db"), |map| map.clear()).unwrap();
     h.state = AppState::open(DataDir::new(&h.dir), Options { log_requests: false, ..Options::default() }).unwrap();
     h.app = toybox_server::api::router(h.state.clone());
 
@@ -917,7 +923,7 @@ async fn an_item_whose_files_are_gone_is_skipped_by_the_background_pass() {
     let catalog = call(&h, "GET", "/api/v1/catalog", Some(&write)).await.json();
     let gone = catalog["assets"][0]["files"][0].as_str().unwrap().to_string();
     std::fs::remove_file(h.library().join(&gone)).unwrap();
-    toybox_core::infra::store::hashes::update(&h.library().join(toybox_core::config::LIBRARY_DB_REL), |map| map.clear()).unwrap();
+    toybox_core::infra::store::hashes::update(&h.config().join("library.db"), |map| map.clear()).unwrap();
     h.state = AppState::open(DataDir::new(&h.dir), Options { log_requests: false, ..Options::default() }).unwrap();
     h.app = toybox_server::api::router(h.state.clone());
     let report = h.state.library.fingerprint_pass().await.unwrap();
@@ -1025,7 +1031,7 @@ async fn safety_copies_are_bounded_and_deleting_leaves_no_empty_set_folders() {
         let reply = import_sky(&h, &write, id, &format!("Sky{n}")).await;
         assert_eq!(reply.status, StatusCode::OK, "{}", String::from_utf8_lossy(&reply.body));
     }
-    let backups = h.library().join("_library_config/migration-backups");
+    let backups = h.config().join("migration-backups");
     assert_eq!(count_named(&backups, "storage-", ""), keep, "N+3 uploads leave only N publication snapshots");
 
     for id in &ids {
@@ -1033,7 +1039,7 @@ async fn safety_copies_are_bounded_and_deleting_leaves_no_empty_set_folders() {
         assert_eq!(deleted.status, StatusCode::OK, "{}", String::from_utf8_lossy(&deleted.body));
     }
     let copies = toybox_core::infra::retention::KEEP_DELETE_CATALOGS;
-    assert_eq!(count_named(&h.library().join("_library_config"), "catalog-before-delete-", ".json"), copies);
+    assert_eq!(count_named(&h.config(), "catalog-before-delete-", ".json"), copies);
     assert_eq!(count_named(&h.dir.join("cache"), "catalog-before-delete-", ".json"), copies);
     let skyboxes = h.library().join("library/skybox");
     assert_eq!(std::fs::read_dir(&skyboxes).map(|r| r.count()).unwrap_or(0), 0, "every emptied set folder is gone");
@@ -1048,12 +1054,12 @@ async fn opening_a_library_shrinks_old_piles_and_removes_existing_empty_set_fold
     let _ = std::fs::remove_dir_all(&dir);
     copy_dir(&made.dir, &dir);
     let library = dir.join("library");
-    let backups = library.join("_library_config/migration-backups");
+    let backups = dir.join("library-config/migration-backups");
     for stamp in 1..=20u32 {
         std::fs::create_dir_all(backups.join(format!("storage-{stamp}"))).unwrap();
         std::fs::write(backups.join(format!("storage-{stamp}/manifest.before.json")), b"{}").unwrap();
     }
-    let config = library.join("_library_config");
+    let config = dir.join("library-config");
     for stamp in 1..=9u32 {
         std::fs::write(config.join(format!("catalog-before-delete-{stamp}.json")), b"{}").unwrap();
     }
@@ -1419,4 +1425,111 @@ async fn a_level_one_client_is_still_served_by_this_server() {
     let h = Harness::new(|_| {});
     let reply = call(&h, "GET", "/api/v1/catalog", Some(&h.admin)).await;
     assert_eq!(reply.status, StatusCode::OK);
+}
+
+// ---------------------------------------------------------------- metadata layout
+
+/// A copy of `made`'s data folder laid out as before the metadata moved out of
+/// the library: `library/_library_config` holds the metadata, no `library-config/`.
+fn old_layout_copy(made: &Harness) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("toybox-server-test-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&made.dir, &dir);
+    std::fs::rename(dir.join("library-config"), dir.join("library").join("_library_config")).unwrap();
+    dir
+}
+
+fn open_at(dir: &Path) -> Result<Harness, String> {
+    let options = Options { log_requests: false, ..Options::default() };
+    let state = AppState::open(DataDir::new(dir), options)?;
+    let app = toybox_server::api::router(state.clone());
+    Ok(Harness { dir: dir.to_path_buf(), state, app, admin: String::new() })
+}
+
+fn set_aside(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir.join("library")).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("_library_config.moved-")).collect()
+}
+
+#[tokio::test]
+async fn an_older_data_folder_has_its_metadata_moved_out_of_the_library_on_first_start() {
+    let made = Harness::new(|_| {});
+    let write = made.token("writer", Role::Write);
+    assert_eq!(import_sky(&made, &write, "uid://kept", "Kept").await.status, StatusCode::OK);
+    let read = made.token("reader", Role::Read);
+    let dir = old_layout_copy(&made);
+
+    let (code, out, err) = cli(&dir, &["status"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("moves to"), "status says the metadata will move: {out}");
+
+    let mut h = open_at(&dir).expect("open");
+    h.admin = made.admin.clone();
+    assert!(dir.join("library-config/library.db").is_file(), "the metadata is in the data folder now");
+    assert!(!dir.join("library/_library_config").exists());
+    let aside = set_aside(&dir);
+    assert_eq!(aside.len(), 1, "the old copy is kept until a person deletes it");
+    assert!(aside[0].join("library.db").is_file());
+    let catalog = call(&h, "GET", "/api/v1/catalog", Some(&read)).await.json();
+    assert_eq!(catalog["assets"][0]["id"], "uid://kept", "the library is served as before");
+
+    // A later start has nothing to move.
+    let _ = h.restarted();
+    assert_eq!(set_aside(&dir).len(), 1);
+    let (_, out, _) = cli(&dir, &["status"]);
+    assert!(out.contains(&format!("Metadata:    {}", dir.join("library-config").display())), "{out}");
+}
+
+#[tokio::test]
+async fn metadata_in_both_places_is_refused_rather_than_guessed() {
+    let made = Harness::new(|_| {});
+    let dir = old_layout_copy(&made);
+    std::fs::create_dir_all(dir.join("library-config")).unwrap();
+    std::fs::write(dir.join("library-config/library.db"), b"some other database").unwrap();
+    let error = open_at(&dir).err().expect("refused");
+    assert!(error.contains("two places"), "{error}");
+    assert!(dir.join("library/_library_config/library.db").is_file(), "nothing was touched");
+    assert_eq!(std::fs::read(dir.join("library-config/library.db")).unwrap(), b"some other database");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_move_interrupted_while_copying_starts_over() {
+    let made = Harness::new(|_| {});
+    let dir = old_layout_copy(&made);
+    // A crash mid-copy leaves a partial staging folder beside the target.
+    std::fs::create_dir_all(dir.join("library-config.moving")).unwrap();
+    std::fs::write(dir.join("library-config.moving/library.db"), b"half a copy").unwrap();
+    let _h = open_at(&dir).expect("open");
+    assert!(!dir.join("library-config.moving").exists());
+    let moved = std::fs::read(dir.join("library-config/library.db")).unwrap();
+    let original = std::fs::read(set_aside(&dir)[0].join("library.db")).unwrap();
+    assert_eq!(moved, original, "the copy was made again from the original");
+}
+
+#[tokio::test]
+async fn a_move_interrupted_after_the_copy_was_put_in_place_is_finished() {
+    let made = Harness::new(|_| {});
+    let dir = old_layout_copy(&made);
+    // A crash after the copy was put in place, before the old folder was renamed.
+    copy_dir(&dir.join("library/_library_config"), &dir.join("library-config"));
+    std::fs::write(dir.join("library-config/moved-from-library.txt"), b"Moved here\n").unwrap();
+    let _h = open_at(&dir).expect("open");
+    assert!(!dir.join("library/_library_config").exists());
+    assert_eq!(set_aside(&dir).len(), 1);
+}
+
+#[test]
+fn the_metadata_folder_can_be_put_somewhere_else() {
+    let dir = std::env::temp_dir().join(format!("toybox-server-test-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let elsewhere = std::env::temp_dir().join(format!("toybox-server-test-{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::SeqCst)));
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&elsewhere));
+    let custom = elsewhere.to_string_lossy().into_owned();
+    let (code, out, err) = cli(&dir, &["init", "--name", "Split", "--library-config", &custom]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(elsewhere.join("library.db").is_file());
+    assert!(!dir.join("library-config").exists() && !dir.join("library/_library_config").exists());
+    let (code, out, err) = cli(&dir, &["status", "--library-config", &custom]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("items") && out.contains(&format!("Metadata:    {custom}")), "{out}");
+    let _ = (std::fs::remove_dir_all(&dir), std::fs::remove_dir_all(&elsewhere));
 }

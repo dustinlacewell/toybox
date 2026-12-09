@@ -327,7 +327,7 @@ pub fn update_entries(handle: &LibraryHandle, edits: &[MetadataEdit]) -> AppResu
 
         // The safety copy: the entries of the edited items as they were.
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let config_dir = root.join("_library_config");
+        let config_dir = crate::infra::layout::config_dir(root);
         fsio::write_bytes(&config_dir.join(format!("{BACKUP_PREFIX}{stamp}.json")), &serde_json::to_vec_pretty(&serde_json::json!({ "assets": old_entries }))?)?;
         let puts: Vec<ItemPut> = item_ids
             .iter()

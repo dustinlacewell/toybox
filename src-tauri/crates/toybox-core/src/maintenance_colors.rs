@@ -22,7 +22,7 @@ fn repair_inner(root: &Path, apply: bool) -> AppResult<RepairReport> {
     // A library nobody opened since the databases arrived still has its JSON manifest.
     let doc = match crate::infra::store::read_manifest(root) {
         Ok(doc) => doc,
-        Err(error) => match std::fs::read(root.join(crate::config::SEED_REL)) {
+        Err(error) => match std::fs::read(crate::infra::layout::seed(root)) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(_) => return Err(error),
         },
@@ -30,7 +30,7 @@ fn repair_inner(root: &Path, apply: bool) -> AppResult<RepairReport> {
     let mut files = BTreeSet::new();
     for entry in seed::parse_seed_entries(&doc)? { collect(&entry, &mut files); }
     let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let backup = root.join("_library_config").join(format!("vertex-color-backup-{timestamp}"));
+    let backup = crate::infra::layout::config_dir(root).join(format!("vertex-color-backup-{timestamp}"));
     let mut report = RepairReport { scanned: files.len(), changed: vec![], backup: None };
     let canonical_root = root.canonicalize()?;
     for (gltf_rel, bin_rel) in files {

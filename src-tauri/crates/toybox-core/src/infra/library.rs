@@ -11,8 +11,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::config;
-use crate::domain::paths;
+use crate::infra::layout;
+#[cfg(test)]
+use crate::{config, domain::paths};
 use crate::error::{AppError, AppResult};
 use crate::infra::registry::{self, LibraryEntry, LibraryHandle, LibraryKind};
 use crate::infra::{fsio, settings};
@@ -216,8 +217,8 @@ impl Registry {
 /// read-only attribute, a read-only volume or share, and missing permission.
 /// Folder-level permissions are not probed.
 pub fn is_writable(root: &Path) -> bool {
-    let database = paths::abs_under_root(&root.to_string_lossy(), config::LIBRARY_DB_REL);
-    let file = if database.is_file() { database } else { paths::abs_under_root(&root.to_string_lossy(), config::SEED_REL) };
+    let database = layout::library_db(root);
+    let file = if database.is_file() { database } else { layout::seed(root) };
     std::fs::OpenOptions::new().append(true).open(file).is_ok()
 }
 
@@ -256,11 +257,11 @@ pub fn validate(root: &Path) -> AppResult<()> {
             root.to_string_lossy()
         )));
     }
-    let database = paths::abs_under_root(&root.to_string_lossy(), config::LIBRARY_DB_REL);
-    let seed = paths::abs_under_root(&root.to_string_lossy(), config::SEED_REL);
+    let database = layout::library_db(root);
+    let seed = layout::seed(root);
     if !fsio::exists(&database) && !fsio::exists(&seed) {
         return Err(AppError::msg(
-            "not a Toybox library: missing _library_config/library.db".to_string(),
+            format!("not a Toybox library: missing {}", database.to_string_lossy()),
         ));
     }
     Ok(())

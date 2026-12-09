@@ -27,6 +27,10 @@ pub struct Cli {
     /// Folder that holds everything the server keeps (library, tokens, caches).
     #[arg(long, global = true, env = "TOYBOX_DATA", default_value = "/var/lib/toybox", value_name = "DIR")]
     pub data: PathBuf,
+    /// Folder for the library's metadata (database, journals, snapshots, backups).
+    /// Default: library-config in the data folder. The asset files stay in <data>/library.
+    #[arg(long, global = true, env = "TOYBOX_LIBRARY_CONFIG", value_name = "DIR")]
+    pub library_config: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -158,7 +162,7 @@ impl From<RoleArg> for Role {
 
 /// Runs the command and returns the exit status for success (0, or 10 for `update --check` with an update waiting).
 pub fn run(cli: Cli) -> Result<i32, String> {
-    let data = DataDir::new(cli.data);
+    let data = DataDir::new(cli.data).with_library_config(cli.library_config);
     let done = |result: Result<(), String>| result.map(|()| 0);
     match cli.command {
         Command::Init { name } => done(init(&data, &name)),
@@ -275,6 +279,9 @@ fn migrate(data: &DataDir, check: bool, json: bool, listen: &str) -> Result<(), 
     if probe(listen).is_some() {
         return Err(format!("A server is running at {listen}. Stop it first (it migrates by itself when it starts, too). Nothing was changed."));
     }
+    if let Some(line) = data.prepare_library()? {
+        println!("{line}");
+    }
     println!("Migrating ...");
     toybox_core::infra::migrations::run(&handle.root, &handle.cache_path).map_err(|e| e.to_string())?;
     let after = toybox_core::infra::preflight::check(&handle.root).map_err(|e| e.to_string())?;
@@ -283,7 +290,7 @@ fn migrate(data: &DataDir, check: bool, json: bool, listen: &str) -> Result<(), 
 }
 
 fn snapshot_list(data: &DataDir) -> Result<(), String> {
-    let snapshots = toybox_core::infra::snapshot::list(&data.library());
+    let snapshots = toybox_core::infra::snapshot::list(&data.handle().root);
     if snapshots.is_empty() {
         println!("No snapshots. One is taken before a migration that rewrites entries.");
         return Ok(());
@@ -302,6 +309,9 @@ fn snapshot_restore(data: &DataDir, name: &str, listen: &str) -> Result<(), Stri
     }
     if probe(listen).is_some() {
         return Err(format!("A server is running at {listen}. Stop it first: systemctl stop toybox-server. Nothing was changed."));
+    }
+    if let Some(line) = data.prepare_library()? {
+        println!("{line}");
     }
     let restored = toybox_core::infra::snapshot::restore(&data.library(), name).map_err(|e| e.to_string())?;
     println!("Restored the library database from {} (format version {}).", restored.snapshot.name, restored.snapshot.from_version);
@@ -493,6 +503,11 @@ fn status(data: &DataDir, listen: &str) -> Result<(), String> {
         Err(e) => format!("{} (PROBLEM: {e})", handle.root.display()),
     };
     println!("  Library:     {library}");
+    if data.metadata_in_library() {
+        println!("  Metadata:    inside the library (moves to {} when the server next starts)", data.library_config().display());
+    } else {
+        println!("  Metadata:    {}", data.library_config().display());
+    }
     let count = |role: Role| config.tokens.iter().filter(|t| t.role == role).count();
     println!(
         "  Tokens:      {} ({} admin, {} write, {} read)",

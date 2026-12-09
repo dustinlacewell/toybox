@@ -8,6 +8,7 @@ pub mod audio;
 mod audio_tests;
 pub mod converter;
 pub mod fsio;
+pub mod layout;
 pub mod library;
 pub mod migrations;
 pub mod preflight;

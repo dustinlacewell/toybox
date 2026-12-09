@@ -53,7 +53,7 @@ pub fn delete_from_library(root: &Path, cache: &Path, ids: &[String]) -> AppResu
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let config_dir = root.join("_library_config");
+    let config_dir = crate::infra::layout::config_dir(root);
     let result = (|| {
         // Safety copies, as JSON documents: the deleted entries, and the deleted catalog assets.
         fsio::write_bytes(

@@ -75,11 +75,12 @@ also manage tokens. Changes apply immediately; no restart. Run these as the
 ## Putting an existing library on the server
 
 Copy a library folder (the one with `_library_config/` and `library/` inside)
-to `/var/lib/toybox/library` **before** the first install, or stop the service
+to `/var/lib/toybox/library` **before** the first install (the server moves
+`_library_config/` out to `/var/lib/toybox/library-config` when it first starts), or stop the service
 and replace the folder, then `sudo chown -R toybox:toybox /var/lib/toybox` and
 start it again. The server notices the new content and reindexes. A library from
 before Toybox used SQLite (one with `_library_config/catalog.json`) is converted
-to `_library_config/library.db` the first time the server opens it; a library that
+to `library.db` the first time the server opens it; a library that
 already has `library.db` is used as it is. Favourites and personal tags are not
 stored on the server (they are in each app's own `user.db`, not in the library
 folder); each Toybox app keeps its own.
@@ -92,7 +93,7 @@ folder); each Toybox app keeps its own.
 | Logs | `journalctl -u toybox-server -f` (one line per request, never tokens) |
 | Update | `sudo toybox-server update` (checks the signature, keeps `toybox-server.previous`, restarts, goes back if it does not start); look first with `toybox-server update --check` (exit 10 = available). Every day by itself: `sudo bash install.sh --auto-update` (`--no-auto-update` stops it). See "Versions and updating" in docs/server.md. |
 | Before an update that changes the library | `sudo -u toybox toybox-server migrate --check` (changes nothing) |
-| Backup | copy `/var/lib/toybox`, including the `-wal` and `-shm` files next to `library/_library_config/library.db` (see docs/server.md) |
+| Backup | copy `/var/lib/toybox`, including the `-wal` and `-shm` files next to `library-config/library.db` (see docs/server.md) |
 | Remove | `sudo bash uninstall.sh` (leaves `/var/lib/toybox` alone) |
 
 ## Files in this folder
