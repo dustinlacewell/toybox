@@ -65,6 +65,9 @@ impl AppState {
                 data.root.display()
             ));
         }
+        if let Some(line) = data.prepare_library()? {
+            eprintln!("{line}");
+        }
         toybox_core::infra::library::validate(&data.library()).map_err(|e| format!("The library folder is not usable: {e}"))?;
         for dir in [data.cache(), data.uploads()] {
             std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;

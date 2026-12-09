@@ -17,8 +17,10 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 
-/// Snapshots live here, below the library folder.
-pub const DIR: &str = "_library_config/snapshots";
+/// Snapshots live here, in the library's metadata folder.
+pub fn dir(root: &Path) -> PathBuf {
+    crate::infra::layout::config_path(root, "snapshots")
+}
 /// How many snapshots are kept.
 pub const KEEP: usize = 3;
 
@@ -57,12 +59,12 @@ fn now() -> u64 {
 }
 
 fn database(root: &Path) -> PathBuf {
-    root.join(crate::config::LIBRARY_DB_REL)
+    crate::infra::layout::library_db(root)
 }
 
 /// Where a snapshot taken now at `from_version` would go (it is not created).
 pub fn planned_path(root: &Path, from_version: u32) -> PathBuf {
-    root.join(DIR).join(format!("library-v{from_version}-{}.db", utc_stamp(now())))
+    dir(root).join(format!("library-v{from_version}-{}.db", utc_stamp(now())))
 }
 
 /// Take a snapshot of `library.db` and drop the oldest beyond [`KEEP`]. Returns its path.
@@ -71,7 +73,7 @@ pub fn take(root: &Path, from_version: u32) -> AppResult<PathBuf> {
     if !source.is_file() {
         return Err(AppError::msg("There is no library database to take a snapshot of"));
     }
-    let folder = root.join(DIR);
+    let folder = dir(root);
     std::fs::create_dir_all(&folder).map_err(|e| AppError::file("Create directory", &folder, e))?;
     // Names are by the second; two in one second take the next free second, so the order stays the time order.
     let mut at = now();
@@ -135,7 +137,7 @@ fn downgrade_for(path: &Path, from_version: u32) -> AppResult<()> {
 /// The snapshots, newest first.
 pub fn list(root: &Path) -> Vec<Snapshot> {
     let mut out = Vec::new();
-    let Ok(read) = std::fs::read_dir(root.join(DIR)) else { return out };
+    let Ok(read) = std::fs::read_dir(dir(root)) else { return out };
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(rest) = name.strip_prefix("library-v").and_then(|rest| rest.strip_suffix(".db")) else { continue };
@@ -224,7 +226,7 @@ pub fn restore(root: &Path, name: &str) -> AppResult<Restored> {
         )));
     }
     let live = database(root);
-    let previous = root.join(format!("{}.before-restore-{}", crate::config::LIBRARY_DB_REL, utc_stamp(now())));
+    let previous = crate::infra::layout::config_path(root, &format!("library.db.before-restore-{}", utc_stamp(now())));
     if live.is_file() {
         let connection = Connection::open_with_flags(&live, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
         connection.execute("VACUUM INTO ?1", [&previous.to_string_lossy().to_string()])?;
@@ -237,7 +239,7 @@ pub fn restore(root: &Path, name: &str) -> AppResult<Restored> {
     }
     std::fs::rename(&staged, &live).map_err(|e| AppError::file("Replace the library database", &live, e))?;
     // The library is at the snapshot's version again: an older Toybox may open it.
-    let journal = root.join("_library_config/migrations.json");
+    let journal = crate::infra::layout::migrations_journal(root);
     if let Ok(bytes) = std::fs::read(&journal) {
         if let Ok(mut doc) = serde_json::from_slice::<serde_json::Value>(&bytes) {
             if doc["version"].as_u64().is_some_and(|v| v > snapshot.from_version as u64) {

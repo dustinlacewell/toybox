@@ -134,7 +134,7 @@ impl LibraryHandle {
     /// The library database: `<library>/_library_config/library.db` for a local
     /// library, a replica beside the cache for a remote one (its manifest lives on the server).
     pub fn library_db_path(&self) -> PathBuf {
-        if self.is_remote() { self.data_dir().join("library.db") } else { self.root.join(crate::config::LIBRARY_DB_REL) }
+        if self.is_remote() { self.data_dir().join("library.db") } else { crate::infra::layout::library_db(&self.root) }
     }
     /// This computer's personal data for the library (favourites, personal tags, ...).
     pub fn user_db_path(&self) -> PathBuf {

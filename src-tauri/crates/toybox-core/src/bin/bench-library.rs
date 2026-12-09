@@ -230,7 +230,7 @@ fn main() {
         use toybox_core::infra::store::bench_data::{generate, Spec};
         std::fs::create_dir_all(library.user_db_path().parent().unwrap()).unwrap();
         // The library is at the latest migration already (the migration steps read every item's files).
-        std::fs::write(library.root.join("_library_config").join("migrations.json"), json!({"version": toybox_core::domain::library_migrations::LATEST_VERSION, "applied": []}).to_string()).unwrap();
+        std::fs::write(toybox_core::infra::layout::migrations_journal(&library.root), json!({"version": toybox_core::domain::library_migrations::LATEST_VERSION, "applied": []}).to_string()).unwrap();
         let t = Instant::now();
         generate(&library.library_db_path(), &library.user_db_path(), &Spec { prefix: "b", count: n, tag_vocabulary: 3000, copy_of: None, same_id_every: 0, unhashed_every: 0 }).unwrap();
         eprintln!("generated {n} rows directly in {:.1}s", t.elapsed().as_secs_f64());

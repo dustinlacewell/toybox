@@ -240,7 +240,7 @@ pub fn commit(root: &str, previous: &Value, revision: i64, manifest: &Value) -> 
         .unwrap_or_default()
         .as_nanos();
     std::fs::write(
-        root.join("_library_config").join(format!("catalog-before-animation-extraction-{timestamp}.json")),
+        crate::infra::layout::config_dir(root).join(format!("catalog-before-animation-extraction-{timestamp}.json")),
         serde_json::to_vec_pretty(previous)?,
     )?;
     crate::infra::store::write_manifest_checked(root, manifest, revision).map_err(|error| {

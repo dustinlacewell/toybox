@@ -462,7 +462,7 @@ impl Store {
     /// pair every older entry point takes). `user.db` sits where the cache was.
     pub fn local(root: &Path, cache: &Path) -> Store {
         Store {
-            library: root.join(crate::config::LIBRARY_DB_REL),
+            library: crate::infra::layout::library_db(root),
             user: cache.parent().map(|dir| dir.join("user.db")).unwrap_or_else(|| PathBuf::from("user.db")),
             root: root.to_string_lossy().to_string(),
             remote: false,
@@ -520,7 +520,7 @@ impl Store {
 
 /// The library database of a local library at `root`.
 pub fn library_db(root: &Path) -> PathBuf {
-    root.join(crate::config::LIBRARY_DB_REL)
+    crate::infra::layout::library_db(root)
 }
 
 /// Whether a remote library whose app-data folder is `dir` has a catalog cached

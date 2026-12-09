@@ -96,7 +96,9 @@ const PREVIEW_SIZE: u32 = 512;
 pub const META_DONE: &str = "substanceAssets";
 pub const META_REPORT: &str = "substanceAssetsReport";
 const META_CHECKED: &str = "substanceAssetsChecked";
-const PENDING: &str = "_library_config/substance-pending.json";
+fn pending_path(root: &Path) -> PathBuf {
+    crate::infra::layout::config_path(root, "substance-pending.json")
+}
 /// Entries read per page while looking for archives.
 const PAGE: usize = 200;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -303,7 +305,7 @@ fn remembered<'a>(root: &Path, path: &str, skipped: &'a [SkippedFile]) -> Option
 /// read of every entry and never a hash. When the derived rows are not current the check waits for the
 /// rescan the next write starts (it does not read the entries instead).
 pub fn pending(root: &Path, cache: &Path) -> AppResult<bool> {
-    if root.join(PENDING).exists() {
+    if pending_path(root).exists() {
         return Ok(true);
     }
     let store = Store::local(root, cache);
@@ -485,7 +487,7 @@ fn drop_shared_name(file: &Path, run: &mut SubstanceMigration) {
 /// lists a path (other than the items the journal's commit rewrote). An error leaves the journal: the
 /// run must stop.
 fn recover(root: &Path, cache: &Path, store: &Store, elsewhere: &dyn Fn(&str) -> AppResult<bool>, run: &mut SubstanceMigration) -> AppResult<Option<bool>> {
-    let path = root.join(PENDING);
+    let path = pending_path(root);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -806,7 +808,7 @@ fn convert(canonical: &Path, cache: &Path, store: &Store, archive: &str, ids: &[
     let to = abs(canonical, &to_rel);
     let pending = Pending { from: archive.to_string(), to: to_rel.clone(), created: if preview.is_some() { vec![preview_rel.clone()] } else { Vec::new() }, substance: substance.clone(), storage_path };
     // Never over another journal: it is the only record of an archive in flight.
-    let journal = canonical.join(PENDING);
+    let journal = pending_path(canonical);
     if journal.exists() {
         return Err(Failure::Abort(AppError::msg("An earlier Substance archive conversion is not settled; the next open settles it")));
     }
@@ -860,5 +862,5 @@ fn entries_linked(store: &Store, ids: &[String], archive: &str) -> AppResult<boo
 
 #[cfg(test)]
 pub(crate) fn pending_journal(root: &Path) -> PathBuf {
-    root.join(PENDING)
+    pending_path(root)
 }

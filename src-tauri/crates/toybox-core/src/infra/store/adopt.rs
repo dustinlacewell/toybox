@@ -137,7 +137,7 @@ fn build_and_verify(new: &Path, user: &Path, root: &Path, manifest_doc: &Value, 
 /// `root` (cache file `cache`) into databases. Returns whether there was
 /// anything to adopt. Safe to repeat.
 pub fn adopt_local(root: &Path, cache: &Path) -> AppResult<bool> {
-    let manifest_path = root.join(crate::config::SEED_REL);
+    let manifest_path = crate::infra::layout::seed(root);
     if !manifest_path.is_file() {
         return Ok(false);
     }
@@ -157,7 +157,7 @@ pub fn adopt_local(root: &Path, cache: &Path) -> AppResult<bool> {
         std::fs::rename(&new, &db).map_err(|e| AppError::file("Install library database", &db, e))?;
     }
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let backup = root.join("_library_config/migration-backups").join(format!("0004-{stamp}"));
+    let backup = crate::infra::layout::migration_backups(root).join(format!("0004-{stamp}"));
     move_file(cache, &backup.join("cache.before.json"))?;
     move_file(&cache.with_file_name(HASH_FILE), &backup.join("content-hashes.before.json"))?;
     move_file(&manifest_path, &backup.join("manifest.before.json"))?;

@@ -8,15 +8,19 @@ The build downloads it from GitHub and checks its signature, the same way
 
 | In the container | What | Size |
 |---|---|---|
-| `/data` | `server.json` (tokens), `cache/` (thumbnails), `uploads/` (imports in progress) | small |
-| `/data/library` | the assets and `_library_config/library.db` | the whole library |
+| `/data` | `server.json` (tokens), `library-config/` (the library database, journals, snapshots, backups), `cache/` (thumbnails), `uploads/` (imports in progress) | small |
+| `/data/library` | the asset files only | the whole library |
 
-Mount `/data/library` separately to keep the library on a big disk and the rest
-on fast storage. Imports work across the two: finished uploads are copied into
+Mount `/data/library` separately to keep the asset files on a big disk and the
+metadata on fast, backed-up storage. A library from an older server (or the
+desktop app) has its metadata in `library/_library_config/`; the server moves it
+to `/data/library-config` the first time it starts and keeps the old folder as
+`_library_config.moved-<time>` until you delete it. `TOYBOX_LIBRARY_CONFIG` puts
+the metadata folder somewhere else. Imports work across the two: finished uploads are copied into
 the library when they cannot be linked.
 
-The library database is SQLite. Give it a real filesystem: a local disk, not a
-network share (NFS, SMB). On Unraid, mount the disk path
+The library database (in `/data/library-config`) is SQLite. Give `/data` a real
+filesystem: a local disk, not a network share (NFS, SMB). On Unraid, mount the disk path
 (`/mnt/disk1/...`) or a pool path (`/mnt/cache/...`) rather than `/mnt/user/...`.
 
 ## First start

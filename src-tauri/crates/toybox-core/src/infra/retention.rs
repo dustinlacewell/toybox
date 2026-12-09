@@ -153,7 +153,7 @@ pub fn on_open(root: &Path, cache: &Path) {
 
 /// One housekeeping pass; false when it could not run (a publication is in progress).
 pub fn housekeeping(root: &Path, cache: &Path) -> bool {
-    prune_delete_catalogs(&root.join("_library_config"));
+    prune_delete_catalogs(&crate::infra::layout::config_dir(root));
     if let Some(folder) = cache.parent() {
         prune_delete_catalogs(folder);
     }

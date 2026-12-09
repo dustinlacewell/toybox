@@ -7,12 +7,13 @@
 //! publication of step 3) always work on the database form; each of them
 //! commits its documents in one database transaction after saving the originals
 //! and the replacements beside it, and is idempotent, so a crash simply repeats it.
+#[cfg(test)]
+use crate::config;
 use crate::{
-    config,
     domain::{catalog_migrate, catalog_model::Catalog},
     domain::library_migrations::{self, LATEST_VERSION, STEPS},
     error::{AppError, AppResult},
-    infra::{fsio, store::{self, CatalogWrite, Store}},
+    infra::{fsio, layout, store::{self, CatalogWrite, Store}},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -44,9 +45,9 @@ impl Slot {
     }
     fn path(self, root: &Path, cache: &Path) -> PathBuf {
         match self {
-            Self::Manifest => root.join(config::SEED_REL),
+            Self::Manifest => layout::seed(root),
             Self::Cache => cache.into(),
-            Self::Journal => root.join("_library_config").join(JOURNAL),
+            Self::Journal => layout::config_path(root, JOURNAL),
         }
     }
 }
@@ -87,7 +88,7 @@ pub fn run(root: &Path, cache: &Path) -> AppResult<()> {
     let _lock = LOCK
         .lock()
         .map_err(|_| AppError::msg("Migration lock was poisoned"))?;
-    let journal_path = root.join("_library_config").join(JOURNAL);
+    let journal_path = layout::config_path(root, JOURNAL);
     let mut journal: Value = match read_optional(&journal_path)? {
         Some(bytes) => serde_json::from_slice(&bytes)?,
         None => json!({"version":0,"applied":[]}),
@@ -316,7 +317,7 @@ fn commit(root: &Path, store: &Store, version: u32, documents: Documents) -> App
             .map_err(|_| AppError::msg("Invalid system time"))?
             .as_nanos()
     );
-    let config = root.join("_library_config");
+    let config = layout::config_dir(root);
     let backup = config.join("migration-backups").join(&directory);
     let save = |slot: Slot, before: Option<Vec<u8>>, after: Vec<u8>| -> AppResult<()> {
         if let Some(bytes) = before {
@@ -350,7 +351,7 @@ fn commit(root: &Path, store: &Store, version: u32, documents: Documents) -> App
 }
 
 fn recover(root: &Path, cache: &Path) -> AppResult<()> {
-    let config = root.join("_library_config");
+    let config = layout::config_dir(root);
     let Some(bytes) = read_optional(&config.join(PENDING))? else {
         return Ok(());
     };
