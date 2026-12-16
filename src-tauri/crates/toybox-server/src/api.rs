@@ -233,6 +233,8 @@ async fn info(State(state): State<AppState>, principal: Principal, level: Level)
         "revision": if level.feed() { json!(library.revision) } else { json!(library.legacy_revision()) },
         "dbId": library.db_id,
         "thumbRevision": library.thumb_revision,
+        // A file may be sent in several requests (see `store_upload_part`).
+        "partUploads": true,
     })))
 }
 
@@ -612,6 +614,13 @@ async fn store_upload_file(state: &AppState, id: &str, rel: String, request: Req
         return Err(ApiError::not_found("There is no such import in progress. It may have expired; start a new one."));
     }
     let limits = state.uploads.limits;
+    let part = {
+        let number = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+        number(PART_OFFSET_HEADER).zip(number(FILE_SIZE_HEADER))
+    };
+    if let Some((offset, total)) = part {
+        return store_upload_part(state, &id, rel, offset, total, request).await;
+    }
     let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
     if declared.is_some_and(|n| n > limits.max_file_bytes) {
         return Err(ApiError::too_large(format!("That file is larger than the {} MB limit for one file.", limits.max_file_bytes / (1024 * 1024))));
@@ -654,6 +663,91 @@ async fn store_upload_file(state: &AppState, id: &str, rel: String, request: Req
         }
         Err(error) => {
             let _ = tokio::fs::remove_file(&part).await;
+            Err(error)
+        }
+    }
+}
+
+/// A file sent in parts names, with each part, where the part begins and how large the whole file is.
+const PART_OFFSET_HEADER: &str = "x-toybox-part-offset";
+const FILE_SIZE_HEADER: &str = "x-toybox-file-size";
+
+/// One part of a file that arrives in several requests, for clients behind a proxy that
+/// limits the size of a request. The parts come in order: the one at offset zero starts
+/// the file, each next one begins where the last ended, and the one that reaches the
+/// announced size completes it. Until then the answer says how much has been received.
+async fn store_upload_part(state: &AppState, id: &str, rel: String, offset: u64, total: u64, request: Request) -> Result<Json<Value>, ApiError> {
+    let limits = state.uploads.limits;
+    if total > limits.max_file_bytes {
+        return Err(ApiError::too_large(format!("That file is larger than the {} MB limit for one file.", limits.max_file_bytes / (1024 * 1024))));
+    }
+    let overflow = || ApiError::bad_request("bad_part", "That part goes past the size announced for the file.");
+    let declared = request.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
+    if offset > total || declared.is_some_and(|n| n > total - offset) {
+        return Err(overflow());
+    }
+    let mut slot = state.uploads.begin_part(id, &rel, offset)?;
+    let base = state.uploads.files_dir(id);
+    let target = files::resolve_for_write(&base, &rel).map_err(|e| match e {
+        RelPathError::NotAFile => ApiError::conflict("path_conflict", "A file and a folder would have the same name in this import."),
+        other => path_error(other),
+    })?;
+    let parent = target.parent().map(|p| p.to_path_buf()).ok_or_else(|| ApiError::bad_request("bad_upload_path", "That path is not allowed."))?;
+    tokio::fs::create_dir_all(&parent).await.map_err(|_| {
+        ApiError::conflict("path_conflict", "A file and a folder would have the same name in this import.")
+    })?;
+    let file_name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // One name for all the parts of a file, so the next part finds what the last one wrote.
+    let part = parent.join(format!("{file_name}.parts.tbx-part"));
+    let mismatch = || ApiError::conflict("part_mismatch", "That part does not follow what was received of this file. Send the file again from the start.");
+
+    let result: Result<u64, ApiError> = async {
+        let mut file = if offset == 0 {
+            tokio::fs::File::create(&part).await.map_err(ApiError::internal)?
+        } else {
+            let mut file = tokio::fs::OpenOptions::new().write(true).open(&part).await.map_err(|_| mismatch())?;
+            if file.metadata().await.map_err(ApiError::internal)?.len() != offset {
+                return Err(mismatch());
+            }
+            file.seek(std::io::SeekFrom::End(0)).await.map_err(ApiError::internal)?;
+            file
+        };
+        let mut stream = request.into_body().into_data_stream();
+        let mut size = offset;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ApiError::bad_request("upload_interrupted", "The upload was interrupted before it finished."))?;
+            if chunk.len() as u64 > total - size {
+                return Err(overflow());
+            }
+            slot.reserve(chunk.len() as u64)?;
+            file.write_all(&chunk).await.map_err(ApiError::internal)?;
+            size += chunk.len() as u64;
+        }
+        file.flush().await.map_err(ApiError::internal)?;
+        Ok(size)
+    }
+    .await;
+    let path = rel.strip_prefix("package/").unwrap_or(&rel).to_string();
+    match result {
+        Ok(size) if size == total => {
+            if tokio::fs::rename(&part, &target).await.is_err() {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(ApiError::conflict("path_conflict", "A file and a folder would have the same name in this import."));
+            }
+            slot.finish();
+            Ok(Json(json!({ "path": path, "size": size })))
+        }
+        Ok(size) => {
+            slot.pause();
+            Ok(Json(json!({ "path": path, "received": size })))
+        }
+        Err(error) => {
+            // Leave the file as the earlier parts made it, so this part can be sent again.
+            if offset == 0 {
+                let _ = tokio::fs::remove_file(&part).await;
+            } else if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(&part).await {
+                let _ = file.set_len(offset).await;
+            }
             Err(error)
         }
     }

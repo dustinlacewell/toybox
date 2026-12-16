@@ -616,6 +616,47 @@ async fn uploads_stay_in_their_staging_area() {
 }
 
 
+async fn put_part(h: &Harness, path: &str, token: &str, offset: u64, total: u64, bytes: &[u8]) -> Reply {
+    let (offset, total) = (offset.to_string(), total.to_string());
+    let extra = [("x-toybox-part-offset", offset.as_str()), ("x-toybox-file-size", total.as_str())];
+    send(&h.app, build("PUT", path, Some(token), Body::from(bytes.to_vec()), &extra, "127.0.0.1")).await
+}
+
+#[tokio::test]
+async fn a_file_sent_in_parts_is_put_together_in_order() {
+    let h = Harness::new(|_| {});
+    assert_eq!(call(&h, "GET", "/api/v1/info", Some(&h.token("reader", Role::Read))).await.json()["partUploads"], true);
+    let write = h.token("writer", Role::Write);
+    let upload = new_upload(&h, &write).await;
+    let path = format!("/api/v1/uploads/{upload}/files/library/_import_p1/skybox/A/noon.hdr");
+    let staged = h.dir.join("uploads").join(&upload).join("files/library/_import_p1/skybox/A/noon.hdr");
+    let total = SKY.len() as u64;
+
+    // A part that is not the first cannot start a file, and a part cannot pass the announced size.
+    assert_eq!(put_part(&h, &path, &write, 10, total, &SKY[10..]).await.code(), "part_mismatch");
+    assert_eq!(put_part(&h, &path, &write, 0, 4, SKY).await.code(), "bad_part");
+
+    let first = put_part(&h, &path, &write, 0, total, &SKY[..10]).await;
+    assert_eq!((first.status, first.json()["received"].as_u64()), (StatusCode::OK, Some(10)));
+    assert!(!staged.exists(), "the file is not there until its last part");
+    // Out of order, twice the same, or too much: refused, and what was received stays as it was.
+    assert_eq!(put_part(&h, &path, &write, 12, total, &SKY[12..]).await.code(), "part_mismatch");
+    assert_eq!(put_part(&h, &path, &write, 10, total, &[SKY, SKY].concat()).await.code(), "bad_part");
+    let second = put_part(&h, &path, &write, 10, total, &SKY[10..15]).await;
+    assert_eq!(second.json()["received"].as_u64(), Some(15));
+    assert_eq!(put_part(&h, &path, &write, 10, total, &SKY[10..15]).await.code(), "part_mismatch");
+    let last = put_part(&h, &path, &write, 15, total, &SKY[15..]).await;
+    assert_eq!((last.status, last.json()["size"].as_u64()), (StatusCode::OK, Some(total)));
+    assert_eq!(std::fs::read(&staged).unwrap(), SKY);
+
+    // Sending it again from the start replaces it, and the import commits like any other.
+    assert_eq!(put_part(&h, &path, &write, 0, total, &SKY[..7]).await.json()["received"].as_u64(), Some(7));
+    assert_eq!(put_part(&h, &path, &write, 7, total, &SKY[7..]).await.json()["size"].as_u64(), Some(total));
+    let commit = call_json(&h, "POST", &format!("/api/v1/uploads/{upload}/commit"), Some(&write), json!({"entries": [sky_entry("uid://parts", "_import_p1", "A")]})).await;
+    assert_eq!(commit.status, StatusCode::OK, "{}", String::from_utf8_lossy(&commit.body));
+    assert_eq!(commit.json()["imported"].as_array().map(|a| a.len()), Some(1), "{}", commit.json());
+}
+
 #[tokio::test]
 async fn names_that_windows_cannot_store_or_would_merge_are_refused() {
     let h = Harness::new(|_| {});

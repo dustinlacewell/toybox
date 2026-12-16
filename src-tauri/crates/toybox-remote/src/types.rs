@@ -35,6 +35,9 @@ pub struct Info {
     pub db_id: String,
     #[serde(default)]
     pub thumb_revision: i64,
+    /// The server takes a file in several requests (`Client::put_stream`).
+    #[serde(default)]
+    pub part_uploads: bool,
 }
 
 /// One entry of `GET /tokens`.

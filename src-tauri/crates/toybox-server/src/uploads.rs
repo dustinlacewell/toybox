@@ -44,8 +44,17 @@ struct Upload {
     /// used and how many files claim it. This answers "does another file differ
     /// from this one only in case" without scanning the files.
     names: HashMap<String, (String, u32)>,
+    /// Files that are arriving in parts (see `begin_part`), between two parts: the bytes
+    /// received so far, which count against the upload, and whether the file holds a claim
+    /// on its names.
+    parts: HashMap<String, Partial>,
     writers: u32,
     committing: bool,
+}
+
+struct Partial {
+    bytes: u64,
+    claimed: bool,
 }
 
 pub struct Uploads {
@@ -61,6 +70,11 @@ pub struct FileSlot<'a> {
     id: String,
     rel: String,
     reserved: u64,
+    /// Bytes of this file that earlier parts brought (zero for a file sent whole).
+    prior: u64,
+    /// This slot continues a file that is arriving in parts: when the write fails, the
+    /// earlier parts stay.
+    resumed: bool,
     /// Size of the file this one replaces, which stops counting once the new one lands.
     replaces: u64,
     /// This slot holds a claim on the names of its path (released on drop, or
@@ -115,7 +129,7 @@ impl Uploads {
         }
         let id = random_hex(16);
         std::fs::create_dir_all(self.files_dir(&id)).map_err(ApiError::internal)?;
-        uploads.insert(id.clone(), Upload { touched: Instant::now(), bytes: 0, files: HashMap::new(), names: HashMap::new(), writers: 0, committing: false });
+        uploads.insert(id.clone(), Upload { touched: Instant::now(), bytes: 0, files: HashMap::new(), names: HashMap::new(), parts: HashMap::new(), writers: 0, committing: false });
         Ok(id)
     }
 
@@ -160,7 +174,45 @@ impl Uploads {
         }
         upload.writers += 1;
         upload.touched = Instant::now();
-        Ok(FileSlot { uploads: self, id: id.to_string(), rel: rel.to_string(), reserved: 0, replaces, claimed, done: false })
+        Ok(FileSlot { uploads: self, id: id.to_string(), rel: rel.to_string(), reserved: 0, prior: 0, resumed: false, replaces, claimed, done: false })
+    }
+
+    /// Start writing one part of a file that arrives in several requests. The part at
+    /// offset zero starts the file (again); any other must begin where the parts received
+    /// so far end. Between parts the file is held with `FileSlot::pause`.
+    pub fn begin_part(&self, id: &str, rel: &str, offset: u64) -> Result<FileSlot<'_>, ApiError> {
+        if !valid_id(id) {
+            return Err(Self::unknown());
+        }
+        if offset == 0 {
+            if let Some(upload) = self.lock().get_mut(id) {
+                if let Some(partial) = upload.parts.remove(rel) {
+                    upload.bytes = upload.bytes.saturating_sub(partial.bytes);
+                    if partial.claimed {
+                        release_names(upload, rel);
+                    }
+                }
+            }
+            return self.begin_file(id, rel);
+        }
+        let mut uploads = self.lock();
+        let upload = uploads.get_mut(id).ok_or_else(Self::unknown)?;
+        if upload.committing {
+            return Err(ApiError::conflict("upload_busy", "This import is being committed. Wait for it to finish."));
+        }
+        let mismatch = |received: u64| {
+            ApiError::conflict("part_mismatch", format!("That part does not follow what was received of this file ({received} bytes). Send the file again from the start."))
+        };
+        let partial = upload.parts.remove(rel).ok_or_else(|| mismatch(0))?;
+        if partial.bytes != offset {
+            let received = partial.bytes;
+            upload.parts.insert(rel.to_string(), partial);
+            return Err(mismatch(received));
+        }
+        let replaces = upload.files.get(rel).copied().unwrap_or(0);
+        upload.writers += 1;
+        upload.touched = Instant::now();
+        Ok(FileSlot { uploads: self, id: id.to_string(), rel: rel.to_string(), reserved: 0, prior: offset, resumed: true, replaces, claimed: partial.claimed, done: false })
     }
 
     /// Mark an upload as being committed. Fails when files are still arriving
@@ -232,7 +284,7 @@ impl FileSlot<'_> {
     /// Count `more` bytes of this file against the limits.
     pub fn reserve(&mut self, more: u64) -> Result<(), ApiError> {
         let limits = self.uploads.limits;
-        if self.reserved + more > limits.max_file_bytes {
+        if self.prior + self.reserved + more > limits.max_file_bytes {
             return Err(ApiError::too_large(format!(
                 "That file is larger than the {} MB limit for one file.",
                 limits.max_file_bytes / (1024 * 1024)
@@ -253,12 +305,24 @@ impl FileSlot<'_> {
         Ok(())
     }
 
+    /// This part is on disk and more of the file is to come: its bytes stay counted and
+    /// its names stay claimed until the next part (`Uploads::begin_part`).
+    pub fn pause(mut self) {
+        self.done = true;
+        let mut uploads = self.uploads.lock();
+        if let Some(upload) = uploads.get_mut(&self.id) {
+            upload.parts.insert(self.rel.clone(), Partial { bytes: self.prior + self.reserved, claimed: self.claimed });
+            upload.writers = upload.writers.saturating_sub(1);
+            upload.touched = Instant::now();
+        }
+    }
+
     /// The file is complete on disk. A previous version of the same path stops counting.
     pub fn finish(mut self) {
         self.done = true;
         let mut uploads = self.uploads.lock();
         if let Some(upload) = uploads.get_mut(&self.id) {
-            if let Some(old) = upload.files.insert(self.rel.clone(), self.reserved) {
+            if let Some(old) = upload.files.insert(self.rel.clone(), self.prior + self.reserved) {
                 upload.bytes = upload.bytes.saturating_sub(old);
                 // Another write of this path landed first and holds the claim already.
                 if self.claimed {
@@ -280,7 +344,10 @@ impl Drop for FileSlot<'_> {
         if let Some(upload) = uploads.get_mut(&self.id) {
             upload.bytes = upload.bytes.saturating_sub(self.reserved);
             upload.writers = upload.writers.saturating_sub(1);
-            if self.claimed {
+            if self.resumed {
+                // A part failed: the parts before it are still there to continue from.
+                upload.parts.insert(self.rel.clone(), Partial { bytes: self.prior, claimed: self.claimed });
+            } else if self.claimed {
                 release_names(upload, &self.rel);
             }
         }
@@ -327,6 +394,39 @@ mod tests {
         b.finish();
         assert!(uploads.begin_file(&id, "c").is_err(), "file count limit");
         assert!(uploads.begin_file(&id, "a").is_ok(), "replacing an existing file is fine");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_file_in_parts_counts_once_and_continues_where_it_stopped() {
+        let limits = UploadLimits { max_file_bytes: 100, max_upload_bytes: 150, ..Default::default() };
+        let (uploads, dir) = uploads(limits);
+        let id = uploads.create().unwrap();
+        assert!(uploads.begin_part(&id, "a", 40).is_err(), "no first part yet");
+        let mut a = uploads.begin_part(&id, "a", 0).unwrap();
+        a.reserve(40).unwrap();
+        a.pause();
+        assert!(uploads.begin_file(&id, "A").is_err(), "the name stays claimed between parts");
+        assert!(uploads.begin_part(&id, "a", 30).is_err(), "a part must follow the bytes received");
+        // A part that fails leaves the earlier parts in place.
+        let mut a = uploads.begin_part(&id, "a", 40).unwrap();
+        a.reserve(10).unwrap();
+        drop(a);
+        let mut a = uploads.begin_part(&id, "a", 40).unwrap();
+        a.reserve(60).unwrap();
+        assert!(a.reserve(1).is_err(), "per-file limit over all parts");
+        a.finish();
+        let mut b = uploads.begin_file(&id, "b").unwrap();
+        b.reserve(50).unwrap();
+        assert!(b.reserve(1).is_err(), "the parts counted once: 100 + 50");
+        drop(b);
+        // Starting again from zero gives the earlier parts back.
+        let mut c = uploads.begin_part(&id, "c", 0).unwrap();
+        c.reserve(50).unwrap();
+        c.pause();
+        let mut c = uploads.begin_part(&id, "c", 0).unwrap();
+        c.reserve(50).unwrap();
+        c.finish();
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -148,11 +148,11 @@ to a person:
 
 | Status | Meaning (`code`) |
 | --- | --- |
-| 400 | the request is malformed (`bad_request`, `bad_path`, `bad_upload_path`, `not_png`, `no_ids`, `no_entries`, `no_edits`, `too_many_ids`, `invalid_name`, `invalid_metadata`) |
+| 400 | the request is malformed (`bad_request`, `bad_path`, `bad_upload_path`, `bad_part`, `not_png`, `no_ids`, `no_entries`, `no_edits`, `too_many_ids`, `invalid_name`, `invalid_metadata`) |
 | 401 | missing or wrong token (`unauthorized`); carries `WWW-Authenticate: Bearer` |
 | 403 | the token's role is too low (`forbidden`) |
 | 404 | no such item, file, upload or token (`not_found`) |
-| 409 | conflicts (`last_admin`, `name_taken`, `upload_busy`, `path_conflict`) |
+| 409 | conflicts (`last_admin`, `name_taken`, `upload_busy`, `path_conflict`, `part_mismatch`) |
 | 413 | a size limit was hit (`too_large`) |
 | 416 | unsatisfiable `Range` (`range_not_satisfiable`) |
 | 422 | the library rejected the data (`import_failed`, `delete_failed`, `metadata_failed`) |
@@ -188,7 +188,7 @@ algorithm is in [SQLite library storage](sqlite-storage.md#server-protocol-api-v
 ```json
 { "name": "My Toybox", "serverVersion": "0.4.1", "version": "0.4.1", "apiVersion": 2,
   "minApiVersion": 1, "minClientVersion": "0.1.0", "role": "read",
-  "revision": 134, "dbId": "7c1e…", "thumbRevision": 7 }
+  "revision": 134, "dbId": "7c1e…", "thumbRevision": 7, "partUploads": true }
 ```
 
 `serverVersion` (also sent as `version`) is the version of the server program. `minApiVersion` and `minClientVersion` are
@@ -324,7 +324,8 @@ files they refer to are staged under the private namespace
    copied between the two systems.)
    A file larger than the per-file limit, or a total over the per-import limit,
    or more than 5000 files is `413 too_large`; a refused file leaves nothing
-   behind.
+   behind. A large file can be sent in several requests: see
+   [A file in parts](#a-file-in-parts).
 3. `POST /api/v1/uploads/{id}/commit` with `{ "entries": [ … ] }` (at most 5000
    entries, body up to 32 MB):
 
@@ -355,6 +356,35 @@ files they refer to are staged under the private namespace
 Uploads are kept in `uploads/` and removed after one hour without activity;
 they do not survive a server restart. At most 16 uploads are in progress at a
 time (`429 too_many_uploads`).
+
+#### A file in parts
+
+A proxy in front of the server may limit the size of one request (Cloudflare
+refuses a body over 100 MB on its smaller plans), which would stop any larger
+file. So both `PUT .../files/{path}` and `PUT .../package/{path}` also take a
+file in several requests. A server that does says `"partUploads": true` in
+`/info`. Each request carries one part as its body and two headers:
+
+| Header | |
+| --- | --- |
+| `X-Toybox-Part-Offset` | where this part begins in the file, in bytes |
+| `X-Toybox-File-Size` | the size of the whole file |
+
+The parts are sent in order, one at a time. The part at offset 0 starts the
+file (and starts it again when some of it was already received); every other
+part must begin exactly where the parts received so far end. A part that does
+not complete the file answers `200 {"path": "…", "received": n}`; the part that
+reaches the announced size completes it and answers `200 {"path": "…", "size":
+n}` like a file sent whole. Until then the file is not in the upload.
+
+A part that does not follow what was received is `409 part_mismatch`, and one
+that would pass the announced size is `400 bad_part`; either leaves what was
+received as it was, so the right part can still be sent. The size limits apply
+to the whole file, not to a part. Without the two headers a request is a whole
+file, as before.
+
+Toybox and `tbx` send a file larger than 64 MB in parts of 64 MB when the server
+takes parts, and whole otherwise.
 
 How the files get to core: at commit the staged files of the packs named by the
 entries are hard-linked (copied if the disk differs) into
