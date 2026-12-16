@@ -102,6 +102,7 @@ mod tests {
             revision: 1,
             db_id: String::new(),
             thumb_revision: 0,
+            part_uploads: false,
         }
     }
 

@@ -203,6 +203,29 @@ fn package_with(entry: Value, files: Vec<PackageFile>) -> TransferPackage {
 }
 
 #[test]
+fn a_large_file_is_sent_in_parts_and_arrives_whole() {
+    let server = TestServer::start();
+    let mut world = World::new("parts");
+    let library = world.add_loaded(&server, &server.token("me", Role::Write), "Remote");
+    // Parts of 16 bytes: the file below takes several requests, the last one shorter.
+    let client = library.client().with_part_bytes(16);
+    let audio = wav();
+    assert!(audio.len() > 40 && audio.len() % 16 != 0, "the file must take several uneven parts");
+    let sha256 = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&audio))
+    };
+    let file = PackageFile { path: "library/p/c/a.wav".into(), size: audio.len() as u64, sha256 };
+    let upload = client.create_upload().unwrap();
+    client.put_package_file(&upload.id, &file.path, &mut std::io::Cursor::new(audio.clone()), audio.len() as u64).unwrap();
+    // The server checks the digest of what it put together, so an item that arrives is byte for byte the file.
+    let entry = json!({"id":"uid://parts","kind":"audio","pack":"p","category":"c","file":"a.wav"});
+    let reply = client.ingest(&upload.id, &package_with(entry, vec![file]), OnConflict::Skip).unwrap();
+    assert_ne!(format!("{:?}", reply.report.items[0].outcome), "Failed", "{:?}", reply.report.items[0]);
+    assert_eq!(server.ids(), vec!["uid://parts".to_string()]);
+}
+
+#[test]
 fn a_transfer_package_cannot_name_paths_outside_its_staging_or_forge_files() {
     let server = TestServer::start();
     let mut world = World::new("hostile");

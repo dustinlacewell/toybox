@@ -5,7 +5,7 @@
 //! `Debug` print or a log.
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -46,12 +46,20 @@ const LONG_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const JSON_LIMIT: u64 = 256 * 1024 * 1024;
 const ERROR_LIMIT: u64 = 256 * 1024;
+/// The largest request body sent for one file when the server takes a file in parts. Proxies
+/// in front of a server limit the size of a request (Cloudflare: 100 MB on its smaller plans).
+pub const PART_BYTES: u64 = 64 * 1024 * 1024;
+const PART_OFFSET_HEADER: &str = "X-Toybox-Part-Offset";
+const FILE_SIZE_HEADER: &str = "X-Toybox-File-Size";
 
 #[derive(Clone)]
 pub struct Client {
     base: String,
     token: Arc<str>,
     agent: ureq::Agent,
+    /// Whether the server takes a file in parts; asked once, the first time a large file is sent.
+    part_uploads: Arc<OnceLock<bool>>,
+    part_bytes: u64,
 }
 
 impl std::fmt::Debug for Client {
@@ -115,7 +123,13 @@ impl Client {
             .user_agent(format!("Toybox/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        Client { base: base.trim_end_matches('/').to_string(), token: Arc::from(token), agent }
+        Client { base: base.trim_end_matches('/').to_string(), token: Arc::from(token), agent, part_uploads: Arc::default(), part_bytes: PART_BYTES }
+    }
+
+    /// The same client sending files larger than `bytes` in parts of that size (the tests use small ones).
+    pub fn with_part_bytes(mut self, bytes: u64) -> Client {
+        self.part_bytes = bytes.max(1);
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -124,7 +138,7 @@ impl Client {
 
     /// A client for the same server with another token.
     pub fn with_token(&self, token: &str) -> Client {
-        Client { base: self.base.clone(), token: Arc::from(token), agent: self.agent.clone() }
+        Client { base: self.base.clone(), token: Arc::from(token), agent: self.agent.clone(), part_uploads: self.part_uploads.clone(), part_bytes: self.part_bytes }
     }
 
     fn url(&self, path: &str) -> String {
@@ -319,7 +333,29 @@ impl Client {
         self.delete(&format!("/uploads/{upload}"))
     }
 
+    /// Send one file. A file larger than the part size ([`PART_BYTES`]) goes in parts of that size when the
+    /// server takes parts, so that it passes a proxy that limits the size of one request.
     fn put_stream(&self, path: &str, reader: &mut dyn Read, len: u64) -> RemoteResult<()> {
+        if len > self.part_bytes && *self.part_uploads.get_or_init(|| self.info().map(|info| info.part_uploads).unwrap_or(false)) {
+            let mut offset = 0u64;
+            while offset < len {
+                let size = self.part_bytes.min(len - offset);
+                let mut part = (&mut *reader).take(size);
+                let result = self
+                    .agent
+                    .put(self.url(path))
+                    .header("Authorization", self.auth())
+                    .header("Content-Type", "application/octet-stream")
+                    .header("Content-Length", size.to_string())
+                    .header(PART_OFFSET_HEADER, offset.to_string())
+                    .header(FILE_SIZE_HEADER, len.to_string())
+                    .header(API_HEADER, "2").header(CLIENT_HEADER, client_header())
+                    .send(ureq::SendBody::from_reader(&mut part));
+                self.call(result, &[])?;
+                offset += size;
+            }
+            return Ok(());
+        }
         let body = ureq::SendBody::from_reader(reader);
         let result = self
             .agent
